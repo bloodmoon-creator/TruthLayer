@@ -1,10 +1,226 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
-};
+// ============================================================
+// CORS — production-origin allowlist (no wildcard)
+// ============================================================
+
+const ALLOWED_ORIGINS = new Set(
+  (Deno.env.get("ALLOWED_ORIGINS") ??
+    "http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173,http://127.0.0.1:4173")
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean)
+);
+
+const ALLOWED_ORIGIN_SUFFIXES = (Deno.env.get("ALLOWED_ORIGIN_SUFFIXES") ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+function corsHeadersFor(origin: string | null): Record<string, string> {
+  const headers = {
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+  };
+  if (origin && (ALLOWED_ORIGINS.has(origin) || ALLOWED_ORIGIN_SUFFIXES.some((s) => origin.endsWith(s.replace("*", ""))))) {
+    return { ...headers, "Access-Control-Allow-Origin": origin, Vary: "Origin" };
+  }
+  return headers;
+}
+
+// ============================================================
+// SSRF guard — validated outbound fetch (mirrors verify function)
+// ============================================================
+
+const SSRF_TIMEOUT_MS = 30000;
+const MAX_REDIRECTS = 3;
+
+function ipv4IsPrivate(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function hostnameIsBlocked(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
+  if (h === "metadata.google.internal" || h === "metadata" || h === "metadata.azure.internal") return true;
+  if (/^::ffff:\d+\.\d+\.\d+\.\d+$/.test(h)) return ipv4IsPrivate(h.replace("::ffff:", ""));
+  if (h.includes(":")) {
+    if (h === "::" || h === "::1") return true;
+    if (h.startsWith("fc") || h.startsWith("fd")) return true;
+    if (/^fe[89ab]/.test(h)) return true;
+  }
+  if (ipv4IsPrivate(h)) return true;
+  return false;
+}
+
+async function dnsResolvesPublic(hostname: string): Promise<boolean> {
+  if (!hostname.includes(":") && /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return true;
+  if (typeof (Deno as { resolveDns?: unknown }).resolveDns !== "function") return true;
+  try {
+    const records = await Deno.resolveDns(hostname, "A", { signal: AbortSignal.timeout(4000) });
+    if (records.length === 0) return false;
+    if (records.some((ip) => ipv4IsPrivate(ip))) return false;
+    return true;
+  } catch {
+    try {
+      const records = await Deno.resolveDns(hostname, "AAAA", { signal: AbortSignal.timeout(4000) });
+      if (records.length === 0) return false;
+      if (records.some((ip) => hostnameIsBlocked(ip))) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function validateOutboundUrl(raw: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("invalid_url");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("protocol_not_allowed");
+  if (parsed.username || parsed.password) throw new Error("credentials_not_allowed");
+  if (hostnameIsBlocked(parsed.hostname)) throw new Error("host_not_allowed");
+  return parsed;
+}
+
+async function readBodyWithLimit(res: Response, maxBytes: number): Promise<Uint8Array> {
+  const reader = res.body?.getReader();
+  if (!reader) return new Uint8Array(await res.arrayBuffer());
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error("response_too_large");
+      }
+      chunks.push(value);
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+// Validated media fetch: every redirect hop is re-validated, with timeout + size cap.
+async function safeMediaFetch(
+  rawUrl: string,
+  maxBytes: number,
+  hop = 0
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  if (hop > MAX_REDIRECTS) throw new Error("too_many_redirects");
+  const parsed = validateOutboundUrl(rawUrl);
+  if (!(await dnsResolvesPublic(parsed.hostname))) throw new Error("host_not_allowed");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SSRF_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(parsed.toString(), { signal: controller.signal, redirect: "manual" });
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers.get("location");
+    if (!location) throw new Error("redirect_without_location");
+    const next = new URL(location, parsed).toString();
+    void res.body?.cancel();
+    return safeMediaFetch(next, maxBytes, hop + 1);
+  }
+
+  if (!res.ok) throw new Error(`upstream_http_${res.status}`);
+  const contentType = res.headers.get("content-type") ?? "application/octet-stream";
+  const bytes = await readBodyWithLimit(res, maxBytes);
+  return { bytes, contentType };
+}
+
+// ============================================================
+// Rate limiting — server-side, backed by the rate_limits table
+// ============================================================
+
+const RATE_LIMIT_MEDIA = 6;
+const RATE_WINDOW_SECONDS = 900;
+
+function decodeJwtSub(token: string): string | null {
+  try {
+    const payload = token.split(".")[1];
+    if (!payload) return null;
+    const json = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+    return typeof json.sub === "string" ? json.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getCallerIdentifier(req: Request, supabase: ReturnType<typeof createClient>): Promise<string> {
+  const auth = req.headers.get("Authorization") ?? "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+
+  if (token && token !== anonKey) {
+    try {
+      const authClient = createClient(Deno.env.get("SUPABASE_URL") ?? "", anonKey);
+      const { data } = await authClient.auth.getUser(token);
+      if (data.user?.id) return `u:${data.user.id}`;
+    } catch {
+      // fall through to IP-based key
+    }
+  }
+
+  const ip =
+    req.headers.get("cf-connecting-ip") ??
+    (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() ??
+    "unknown";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`ip:${ip}`));
+  const hex = [...new Uint8Array(digest)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `ip:${hex}`;
+}
+
+async function checkRateLimit(
+  supabase: ReturnType<typeof createClient>,
+  identifier: string,
+  endpoint: "verify" | "media-analyze",
+  limit: number
+): Promise<boolean> {
+  try {
+    const since = new Date(Date.now() - RATE_WINDOW_SECONDS * 1000).toISOString();
+    const { count, error } = await supabase
+      .from("rate_limits")
+      .select("id", { count: "exact", head: true })
+      .eq("identifier", identifier)
+      .eq("endpoint", endpoint)
+      .gte("created_at", since);
+    if (error) return true;
+    if ((count ?? 0) >= limit) return false;
+    const { error: insertError } = await supabase.from("rate_limits").insert({ identifier, endpoint });
+    if (insertError) return true;
+    return true;
+  } catch {
+    return true;
+  }
+}
 
 // ============================================================
 // Types (mirror frontend types)
@@ -948,8 +1164,17 @@ ${findingsText}`;
 // ============================================================
 
 Deno.serve(async (req: Request) => {
+  const origin = req.headers.get("Origin");
+  const corsHeaders = corsHeadersFor(origin);
+
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
+  }
+  if (req.method !== "POST") {
+    return new Response(JSON.stringify({ error: "Method not allowed" }), {
+      status: 405,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
   }
 
   try {
@@ -960,11 +1185,22 @@ Deno.serve(async (req: Request) => {
 
     const body = await req.json().catch(() => ({}));
     const investigationId = body.investigationId as string | undefined;
-    if (!investigationId) {
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!investigationId || !UUID_RE.test(investigationId)) {
       return new Response(JSON.stringify({ error: "investigationId is required" }), {
         status: 400,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
+    }
+
+    // Rate limit (server-side, keyed on verified identity or hashed IP)
+    const identifier = await getCallerIdentifier(req, supabase);
+    const allowed = await checkRateLimit(supabase, identifier, "media-analyze", RATE_LIMIT_MEDIA);
+    if (!allowed) {
+      return new Response(
+        JSON.stringify({ error: "rate_limited", message: "Too many analysis requests. Please try again later." }),
+        { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json", "Retry-After": String(RATE_WINDOW_SECONDS) } }
+      );
     }
 
     const { data: investigation, error: invError } = await supabase
@@ -997,23 +1233,30 @@ Deno.serve(async (req: Request) => {
       return jsonResp({ ok: false, error: "no media url" });
     }
 
-    // Fetch the media file
+    // Fetch the media file through the SSRF-guarded fetcher with a size cap
+    const MAX_MEDIA_BYTES = 60 * 1024 * 1024;
+    const ALLOWED_MEDIA_MIMES = ["image/jpeg", "image/jpg", "image/png", "image/webp", "video/mp4", "video/quicktime", "video/webm", "application/octet-stream"];
     let mediaBytes: Uint8Array;
     let contentType: string;
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 30000);
-      const res = await fetch(mediaUrl, { signal: controller.signal });
-      clearTimeout(timer);
-      if (!res.ok) {
-        await failInvestigation(supabase, investigationId, `Failed to fetch media: HTTP ${res.status}`);
-        return jsonResp({ ok: false, error: "fetch failed" });
+      const fetched = await safeMediaFetch(mediaUrl, MAX_MEDIA_BYTES);
+      mediaBytes = fetched.bytes;
+      contentType = fetched.contentType.split(";")[0].trim().toLowerCase() || mimeType || "application/octet-stream";
+      if (!ALLOWED_MEDIA_MIMES.includes(contentType)) {
+        await failInvestigation(supabase, investigationId, "The media file has an unsupported format.");
+        return jsonResp({ ok: false, error: "unsupported media type" });
       }
-      contentType = res.headers.get("content-type") ?? mimeType ?? "application/octet-stream";
-      const buf = await res.arrayBuffer();
-      mediaBytes = new Uint8Array(buf);
     } catch (err) {
-      await failInvestigation(supabase, investigationId, `Failed to fetch media: ${err instanceof Error ? err.message : "unknown"}`);
+      const reason = err instanceof Error ? err.message : "unknown";
+      await failInvestigation(
+        supabase,
+        investigationId,
+        reason === "host_not_allowed" || reason === "protocol_not_allowed" || reason === "invalid_url"
+          ? "The media URL was rejected by the security validator."
+          : reason === "response_too_large"
+          ? "The media file exceeds the maximum supported size."
+          : "The media file could not be retrieved for analysis."
+      );
       return jsonResp({ ok: false, error: "fetch failed" });
     }
 
@@ -1470,28 +1713,9 @@ Deno.serve(async (req: Request) => {
       .eq("id", investigationId);
 
     return jsonResp({ ok: true, investigationId, findings: findings.length, classification, confidence });
-  } catch (err) {
-    // Try to mark investigation as failed
-    try {
-      const supabase = createClient(
-        Deno.env.get("SUPABASE_URL") ?? "",
-        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
-      );
-      const body = await req.clone().json().catch(() => ({}));
-      if (body.investigationId) {
-        await supabase
-          .from("media_investigations")
-          .update({
-            status: "failed",
-            error_message: err instanceof Error ? err.message : "Internal error",
-            completed_at: new Date().toISOString(),
-          })
-          .eq("id", body.investigationId);
-      }
-    } catch {
-      // ignore
-    }
-    return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "Internal error" }), {
+  } catch (_err) {
+    // Sanitized error: never leak stack traces or internal details.
+    return new Response(JSON.stringify({ error: "Internal error" }), {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
