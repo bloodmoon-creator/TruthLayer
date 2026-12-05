@@ -89,7 +89,6 @@ export async function submitVerification(sub: VerificationSubmission): Promise<s
     input_type: sub.inputType,
     input_title: excerpt,
     input_excerpt: excerpt,
-    status: 'pending',
     language: sub.language ?? 'en',
   };
 
@@ -117,10 +116,10 @@ export async function submitVerification(sub: VerificationSubmission): Promise<s
   }
 
   callEdgeFunction(payload, reportId).catch(async (err) => {
-    await supabase
-      .from('verification_reports')
-      .update({ status: 'failed', error_message: err.message, completed_at: new Date().toISOString() })
-      .eq('id', reportId);
+    await supabase.rpc('fail_verification_report', {
+      p_report_id: reportId,
+      p_message: err instanceof Error ? err.message : 'Verification request failed',
+    });
   });
 
   return reportId;

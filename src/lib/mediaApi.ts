@@ -79,7 +79,6 @@ export async function submitMediaInvestigation(sub: MediaSubmission): Promise<st
     is_guest: isGuest,
     media_type: sub.mediaType,
     input_method: sub.inputMethod,
-    status: 'pending',
   };
 
   if (sub.inputMethod === 'url') {
@@ -125,14 +124,10 @@ export async function submitMediaInvestigation(sub: MediaSubmission): Promise<st
         })
         .eq('id', investigationId);
     } catch (err) {
-      await supabase
-        .from('media_investigations')
-        .update({
-          status: 'failed',
-          error_message: `Upload failed: ${err instanceof Error ? err.message : 'unknown'}`,
-          completed_at: new Date().toISOString(),
-        })
-        .eq('id', investigationId);
+      await supabase.rpc('fail_media_investigation', {
+        p_investigation_id: investigationId,
+        p_message: `Upload failed: ${err instanceof Error ? err.message : 'unknown'}`,
+      });
       throw err;
     }
   }
@@ -153,14 +148,10 @@ export async function submitMediaInvestigation(sub: MediaSubmission): Promise<st
   }
 
   callMediaEdgeFunction(payload).catch(async (err) => {
-    await supabase
-      .from('media_investigations')
-      .update({
-        status: 'failed',
-        error_message: err instanceof Error ? err.message : 'Analysis failed',
-        completed_at: new Date().toISOString(),
-      })
-      .eq('id', investigationId);
+    await supabase.rpc('fail_media_investigation', {
+      p_investigation_id: investigationId,
+      p_message: err instanceof Error ? err.message : 'Analysis failed',
+    });
   });
 
   return investigationId;

@@ -53,10 +53,16 @@ function ipv4IsPrivate(ip: string): boolean {
 
 function ipv6IsPrivate(host: string): boolean {
   const h = host.toLowerCase();
-  if (h === "::" || h === "::1" || h === "::ffff:127.0.0.1") return true;
-  // IPv4-mapped
+  if (h === "::" || h === "::1") return true;
+  // IPv4-mapped: match both dotted (::ffff:127.0.0.1) and hex (::ffff:7f00:1) forms
   const mapped = h.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
   if (mapped) return ipv4IsPrivate(mapped[1]);
+  const hexMapped = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMapped) {
+    const g1 = parseInt(hexMapped[1], 16);
+    const g2 = parseInt(hexMapped[2], 16);
+    return ipv4IsPrivate(`${g1 >> 8}.${g1 & 255}.${g2 >> 8}.${g2 & 255}`);
+  }
   const first = h.split(":")[0];
   const hex = parseInt(first, 16);
   if (!Number.isNaN(hex)) {
@@ -72,15 +78,28 @@ function hostnameIsBlocked(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
   if (h === "metadata.google.internal" || h === "metadata" || h === "metadata.azure.internal") return true;
-  if (ipv4IsPrivate(h)) return true;
-  if (h.includes(":") && ipv6IsPrivate(h)) return true;
+  // IPv4-mapped IPv6: dotted (::ffff:127.0.0.1) and hex (::ffff:7f00:1) forms
+  const mapped = h.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return ipv4IsPrivate(mapped[1]);
+  const hexMapped = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMapped) {
+    const g1 = parseInt(hexMapped[1], 16);
+    const g2 = parseInt(hexMapped[2], 16);
+    if (ipv4IsPrivate(`${g1 >> 8}.${g1 & 255}.${g2 >> 8}.${g2 & 255}`)) return true;
+  }
+  if (h.includes(":")) {
+    if (h === "::" || h === "::1") return true;
+    if (h.startsWith("fc") || h.startsWith("fd")) return true;
+    if (/^fe[89ab]/.test(h)) return true;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) && ipv4IsPrivate(h)) return true;
   return false;
 }
 
 async function dnsResolvesPublic(hostname: string): Promise<boolean> {
   // Literal IPs already validated; hostnames must resolve to public addresses
   // to defend against DNS rebinding into private ranges.
-  if (ipv4IsPrivate(hostname) === false && !hostname.includes(":") && /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return true;
+  if (!hostname.includes(":") && /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return true;
   if (typeof (Deno as { resolveDns?: unknown }).resolveDns !== "function") {
     // Resolver unavailable: fall back to hostname blocklist only.
     return true;
@@ -185,17 +204,6 @@ export async function safeFetch(
 
 const RATE_LIMIT_VERIFY = 10;
 const RATE_WINDOW_SECONDS = 900;
-
-function decodeJwtSub(token: string): string | null {
-  try {
-    const payload = token.split(".")[1];
-    if (!payload) return null;
-    const json = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
-    return typeof json.sub === "string" ? json.sub : null;
-  } catch {
-    return null;
-  }
-}
 
 async function getCallerIdentifier(req: Request, supabase: ReturnType<typeof createClient>): Promise<string> {
   const auth = req.headers.get("Authorization") ?? "";

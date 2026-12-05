@@ -1,9 +1,13 @@
 {
   "projectId": "72569118",
   "functions": {
+    "media-analyze": {
+      "hasChanged": false,
+      "hash": "669c1c64bb3c2e9131165817095923c2168aca1723bc61473d467b9796762ea1"
+    },
     "verify": {
       "hasChanged": false,
-      "hash": "ef3f00c56a872bb9bc5ff1ba9cb7f7f9e595755cc1c24d1644a336e00342f83f"
+      "hash": "7d0f97b2028bec3d6c447a4281a705d1990a405f479081b8fcacffc779a5e21d"
     }
   }
 }

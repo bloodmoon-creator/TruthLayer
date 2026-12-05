@@ -54,13 +54,21 @@ function hostnameIsBlocked(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
   if (h === "metadata.google.internal" || h === "metadata" || h === "metadata.azure.internal") return true;
-  if (/^::ffff:\d+\.\d+\.\d+\.\d+$/.test(h)) return ipv4IsPrivate(h.replace("::ffff:", ""));
+  // IPv4-mapped IPv6: dotted (::ffff:127.0.0.1) and hex (::ffff:7f00:1) forms
+  const mapped = h.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return ipv4IsPrivate(mapped[1]);
+  const hexMapped = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMapped) {
+    const g1 = parseInt(hexMapped[1], 16);
+    const g2 = parseInt(hexMapped[2], 16);
+    if (ipv4IsPrivate(`${g1 >> 8}.${g1 & 255}.${g2 >> 8}.${g2 & 255}`)) return true;
+  }
   if (h.includes(":")) {
     if (h === "::" || h === "::1") return true;
     if (h.startsWith("fc") || h.startsWith("fd")) return true;
     if (/^fe[89ab]/.test(h)) return true;
   }
-  if (ipv4IsPrivate(h)) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) && ipv4IsPrivate(h)) return true;
   return false;
 }
 
@@ -162,17 +170,6 @@ async function safeMediaFetch(
 
 const RATE_LIMIT_MEDIA = 6;
 const RATE_WINDOW_SECONDS = 900;
-
-function decodeJwtSub(token: string): string | null {
-  try {
-    const payload = token.split(".")[1];
-    if (!payload) return null;
-    const json = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
-    return typeof json.sub === "string" ? json.sub : null;
-  } catch {
-    return null;
-  }
-}
 
 async function getCallerIdentifier(req: Request, supabase: ReturnType<typeof createClient>): Promise<string> {
   const auth = req.headers.get("Authorization") ?? "";
@@ -1230,7 +1227,7 @@ Deno.serve(async (req: Request) => {
 
     if (!mediaUrl) {
       await failInvestigation(supabase, investigationId, "No media URL available for analysis");
-      return jsonResp({ ok: false, error: "no media url" });
+      return jsonResp({ ok: false, error: "no media url" }, 200, corsHeaders);
     }
 
     // Fetch the media file through the SSRF-guarded fetcher with a size cap
@@ -1244,7 +1241,7 @@ Deno.serve(async (req: Request) => {
       contentType = fetched.contentType.split(";")[0].trim().toLowerCase() || mimeType || "application/octet-stream";
       if (!ALLOWED_MEDIA_MIMES.includes(contentType)) {
         await failInvestigation(supabase, investigationId, "The media file has an unsupported format.");
-        return jsonResp({ ok: false, error: "unsupported media type" });
+        return jsonResp({ ok: false, error: "unsupported media type" }, 200, corsHeaders);
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : "unknown";
@@ -1257,7 +1254,7 @@ Deno.serve(async (req: Request) => {
           ? "The media file exceeds the maximum supported size."
           : "The media file could not be retrieved for analysis."
       );
-      return jsonResp({ ok: false, error: "fetch failed" });
+      return jsonResp({ ok: false, error: "fetch failed" }, 200, corsHeaders);
     }
 
     const fileSize = mediaBytes.length;
@@ -1712,7 +1709,7 @@ Deno.serve(async (req: Request) => {
       })
       .eq("id", investigationId);
 
-    return jsonResp({ ok: true, investigationId, findings: findings.length, classification, confidence });
+    return jsonResp({ ok: true, investigationId, findings: findings.length, classification, confidence }, 200, corsHeaders);
   } catch (_err) {
     // Sanitized error: never leak stack traces or internal details.
     return new Response(JSON.stringify({ error: "Internal error" }), {
@@ -1726,7 +1723,7 @@ Deno.serve(async (req: Request) => {
 // Helpers
 // ============================================================
 
-function jsonResp(data: unknown, status = 200): Response {
+function jsonResp(data: unknown, status = 200, corsHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
