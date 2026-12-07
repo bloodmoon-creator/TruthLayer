@@ -21,19 +21,23 @@
 ## Decisions, constraints & rationale
 
 - Stack: Vite/React frontend; Supabase-style database with RLS; two deployed edge functions.
+- Gemini integration is fully implemented and deployed in both edge functions; only missing piece is the user-set `GEMINI_API_KEY` secret:
+  - Text function: Gemini handles claim extraction (up to 8 verifiable statements) and verdicts, reasoning over independently retrieved DuckDuckGo/Crossref sources; structured output restricted to provided evidence; explanations cite source numbers for traceability.
+  - Media function: Gemini writes interpretive summary of forensic findings; upgraded to current Gemini model and given prompt-injection protections, then redeployed.
+  - Both functions include prompt-injection defenses (treat content as data, ignore embedded instructions) and automatic fallback to the heuristic engine if Gemini fails/unreachable.
+- Gemini activates instantly when the secret is set — no redeploy needed.
 - Security hardening is complete and verified:
-  - SSRF protection in outbound URL fetching: HTTP/HTTPS only; blocks private/link-local/CGNAT/multicast/IPv6 loopback ranges incl. IPv4-mapped hex bypass; DNS rebinding defense; manual redirect re-validation (max 3 hops); 12–30s timeouts; 2MB page / 60MB media size caps.
-  - Rate limiting via client-invisible `rate_limits` table; verify 10 req/15 min, media 6 req/15 min; 429 + Retry-After; keyed on server-verified identity or hashed IP.
-  - CORS switched from wildcard to origin allowlist; production domains configurable via `ALLOWED_ORIGINS` secret.
-  - DB grants locked: clients cannot write sensitive fields (status, error_message, overall_confidence, final_classification, etc.); `handle_new_user` not callable by users; safe ownership-checked functions added for frontend "mark report failed" flow; RLS not weakened.
-  - Input validation server-side (UUID, lengths, media MIME/size); generic 500 errors, no stack traces to clients.
-- Gemini-powered claim extraction and verdicts implemented; reasons over independently retrieved DuckDuckGo/Crossref sources with citations; heuristic fallback when `GEMINI_API_KEY` secret is absent.
+  - SSRF protection in outbound URL fetching (scheme checks, private-range blocking incl. IPv4-mapped hex bypass, DNS rebinding defense, redirect re-validation ≤3 hops, timeouts, size caps).
+  - Rate limiting via client-invisible `rate_limits` table (verify 10/15 min, media 6/15 min; 429 + Retry-After).
+  - CORS origin allowlist via `ALLOWED_ORIGINS` secret (no wildcard).
+  - DB grants locked; safe ownership-checked functions for frontend "mark report failed" flow; RLS not weakened.
+  - Server-side input validation; generic 500 errors to clients.
 - SSRF validated with 24 unit tests; grants/CORS/rate-limit verified against live database.
 
 ## Open questions & assumptions
 
-- Live end-to-end smoke test still needed (sandbox has no outbound network): submit a fact-check as guest and logged in against deployed functions.
-- `GEMINI_API_KEY` secret must be set to enable AI reasoning; heuristic fallback in place until then.
+- User must add `GEMINI_API_KEY` via database Secrets (aistudio.google.com/apikey); heuristic fallback runs until then.
+- Live end-to-end smoke test still needed once the key is set (sandbox has no outbound network): guest + logged-in fact-check against deployed functions.
 - Production domain must be added to `ALLOWED_ORIGINS` secret at deploy time.
 - Background image filename/public path still needs confirmation; neon aesthetic's extent into components is unconfirmed.
 - Video frame extraction / reverse image search require external services — out of scope, deferred.
